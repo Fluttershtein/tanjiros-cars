@@ -207,7 +207,22 @@ def car_physics_stats(car, tun):
 # --- Pygame / OpenGL ---
 
 pygame.init()
-screen = pygame.display.set_mode((SCREEN_W, SCREEN_H), DOUBLEBUF | OPENGL)
+try:
+    _info = pygame.display.Info()
+    _desk = (_info.current_w, _info.current_h)
+except Exception:
+    _desk = (1000, 700)
+if _desk[0] >= 1024 and _desk[1] >= 640:
+    try:
+        screen = pygame.display.set_mode((0, 0), DOUBLEBUF | OPENGL | FULLSCREEN)
+    except Exception:
+        screen = pygame.display.set_mode((1000, 700), DOUBLEBUF | OPENGL)
+else:
+    screen = pygame.display.set_mode((1000, 700), DOUBLEBUF | OPENGL)
+WIN_W, WIN_H = screen.get_size()
+# Katta ekran: UI 700 balandlikda masshtablanadi, kenglik monitorga moslashadi
+SCREEN_H = 700
+SCREEN_W = max(1000, int(round(WIN_W * SCREEN_H / float(WIN_H))))
 pygame.display.set_caption("Tanjiro's cars")
 clock = pygame.time.Clock()
 
@@ -231,6 +246,216 @@ glFogi(GL_FOG_MODE, GL_LINEAR)
 
 quadric = gluNewQuadric()
 gluQuadricNormals(quadric, GLU_SMOOTH)
+
+
+# --- Ovoz (fayllarsiz, Python bilan yasalgan effektlar) ---
+
+_MIX_RATE = 22050
+SOUND_ON = False
+MUTED = False
+SOUNDS = {}
+ENGINE_CH = []
+NITRO_CH = None
+
+
+def _tone(freq, dur, vol=0.5, kind="sine", freq_to=None, release=0.05):
+    n = max(1, int(_MIX_RATE * dur))
+    nr = max(1, int(_MIX_RATE * release))
+    out = []
+    phase = 0.0
+    for i in range(n):
+        t = i / float(n)
+        f = freq if freq_to is None else freq + (freq_to - freq) * t
+        phase += math.tau * f / _MIX_RATE
+        if kind == "square":
+            s = 1.0 if math.sin(phase) >= 0 else -1.0
+        elif kind == "saw":
+            s = sum(math.sin(phase * k) / k for k in range(1, 7)) * 0.55
+        else:
+            s = math.sin(phase)
+        env = 1.0
+        if i < nr:
+            env = i / float(nr)
+        elif i > n - nr:
+            env = (n - i) / float(nr)
+        out.append(s * env * vol)
+    return out
+
+
+def _noise(dur, vol=0.5, decay=5.0, lowpass=0.22):
+    n = max(1, int(_MIX_RATE * dur))
+    out = []
+    prev = 0.0
+    for i in range(n):
+        prev += (random.uniform(-1.0, 1.0) - prev) * lowpass
+        env = math.exp(-decay * i / float(n)) * (1.0 - i / float(n))
+        out.append(prev * env * vol * 2.2)
+    return out
+
+
+def _seq(parts, gap=0.0):
+    out = []
+    pad = [0.0] * int(_MIX_RATE * gap)
+    for p in parts:
+        out.extend(p)
+        if gap > 0:
+            out.extend(pad)
+    return out
+
+
+def _engine_loop(freq, vol=0.5):
+    n = max(64, int(round(_MIX_RATE * 2.0 / freq)))
+    out = []
+    for i in range(n):
+        ph = math.tau * i * 2.0 / n
+        s = (math.sin(ph) + 0.5 * math.sin(2 * ph) + 0.3 * math.sin(3 * ph) + 0.15 * math.sin(4 * ph)) * 0.55
+        out.append(s * vol)
+    return out
+
+
+def _whoosh_loop():
+    n = int(_MIX_RATE * 0.25)
+    freqs = [172.0, 232.0, 312.0, 420.0, 560.0, 732.0]
+    out = []
+    for i in range(n):
+        t = i / float(_MIX_RATE)
+        s = sum(math.sin(math.tau * fr * t + k) for k, fr in enumerate(freqs)) / len(freqs)
+        out.append(s * 0.9)
+    return out
+
+
+def _to_sound(samples):
+    import array
+    import io
+    import wave
+    buf = io.BytesIO()
+    w = wave.open(buf, "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(_MIX_RATE)
+    data = array.array("h", (int(max(-1.0, min(1.0, s)) * 23000) for s in samples))
+    w.writeframes(data.tobytes())
+    w.close()
+    buf.seek(0)
+    return pygame.mixer.Sound(file=buf)
+
+
+def init_sounds():
+    global SOUND_ON
+    try:
+        pygame.mixer.quit()
+        pygame.mixer.init(_MIX_RATE, -16, 1, 512)
+        pygame.mixer.set_num_channels(16)
+        SOUNDS["move"] = _to_sound(_tone(720, 0.055, 0.35, release=0.03))
+        SOUNDS["select"] = _to_sound(_seq([_tone(660, 0.07, 0.4), _tone(990, 0.11, 0.4)]))
+        SOUNDS["back"] = _to_sound(_tone(480, 0.1, 0.35, freq_to=320))
+        SOUNDS["beep"] = _to_sound(_tone(520, 0.16, 0.5))
+        SOUNDS["go"] = _to_sound(_tone(1040, 0.38, 0.55))
+        SOUNDS["gate"] = _to_sound(_seq([_tone(660, 0.07, 0.45), _tone(880, 0.07, 0.45), _tone(1320, 0.14, 0.45)]))
+        SOUNDS["pickup"] = _to_sound(_seq([_tone(990, 0.06, 0.4), _tone(1320, 0.1, 0.4)]))
+        SOUNDS["crash"] = _to_sound(_seq([_noise(0.32, 0.55, decay=5.0, lowpass=0.18),
+                                          _tone(90, 0.2, 0.45, freq_to=45, release=0.15)]))
+        SOUNDS["nitro"] = _to_sound(_noise(0.5, 0.35, decay=1.5, lowpass=0.55))
+        SOUNDS["nitro_loop"] = _to_sound(_whoosh_loop())
+        SOUNDS["win"] = _to_sound(_seq([_tone(523, 0.12, 0.45), _tone(659, 0.12, 0.45),
+                                        _tone(784, 0.12, 0.45), _tone(1047, 0.32, 0.45, release=0.12)]))
+        SOUNDS["lose"] = _to_sound(_seq([_tone(392, 0.16, 0.45), _tone(311, 0.16, 0.45),
+                                         _tone(233, 0.34, 0.45, freq_to=180)]))
+        SOUNDS["buy"] = _to_sound(_seq([_tone(880, 0.06, 0.4), _tone(1320, 0.06, 0.4), _tone(1760, 0.12, 0.4)]))
+        SOUNDS["engine_lo"] = _to_sound(_engine_loop(48))
+        SOUNDS["engine_mid"] = _to_sound(_engine_loop(92))
+        SOUNDS["engine_hi"] = _to_sound(_engine_loop(150))
+        SOUND_ON = True
+        _start_loops()
+    except Exception:
+        SOUND_ON = False
+        SOUNDS.clear()
+        ENGINE_CH.clear()
+
+
+def _start_loops():
+    global NITRO_CH
+    if not SOUND_ON:
+        return
+    ENGINE_CH.clear()
+    for idx, name in ((1, "engine_lo"), (2, "engine_mid"), (3, "engine_hi")):
+        ch = pygame.mixer.Channel(idx)
+        ch.play(SOUNDS[name], loops=-1)
+        ch.set_volume(0.0)
+        ENGINE_CH.append(ch)
+    NITRO_CH = pygame.mixer.Channel(4)
+    NITRO_CH.play(SOUNDS["nitro_loop"], loops=-1)
+    NITRO_CH.set_volume(0.0)
+
+
+def play_sound(name, vol=1.0):
+    if not SOUND_ON or MUTED:
+        return
+    s = SOUNDS.get(name)
+    if s is None:
+        return
+    try:
+        s.set_volume(clamp(vol, 0.0, 1.0))
+        s.play()
+    except Exception:
+        pass
+
+
+def toggle_mute():
+    global MUTED
+    MUTED = not MUTED
+    if not SOUND_ON:
+        return
+    if MUTED:
+        pygame.mixer.stop()
+    else:
+        _start_loops()
+
+
+def set_engine_volume(frac):
+    if not SOUND_ON or len(ENGINE_CH) < 3:
+        return
+    f = clamp(frac, 0.0, 1.0)
+    lo = max(0.0, 1.0 - f * 2.4)
+    mid = max(0.0, 1.0 - abs(f - 0.55) * 2.6)
+    hi = max(0.0, (f - 0.5) * 2.0)
+    m = 0.0 if MUTED else 1.0
+    try:
+        ENGINE_CH[0].set_volume(lo * 0.34 * m)
+        ENGINE_CH[1].set_volume(mid * 0.28 * m)
+        ENGINE_CH[2].set_volume(hi * 0.24 * m)
+    except Exception:
+        pass
+
+
+def update_audio(g):
+    if not SOUND_ON:
+        return
+    if g is None or MUTED:
+        return
+    car = g["car"]
+    frac = abs(car["speed"]) / max(1.0, g["stats"]["vmax"])
+    set_engine_volume(frac)
+    if NITRO_CH is not None:
+        try:
+            NITRO_CH.set_volume(0.32 if g.get("nitro_on") else 0.0)
+        except Exception:
+            pass
+
+
+def silence_audio():
+    if not SOUND_ON:
+        return
+    for ch in ENGINE_CH:
+        try:
+            ch.set_volume(0.0)
+        except Exception:
+            pass
+    if NITRO_CH is not None:
+        try:
+            NITRO_CH.set_volume(0.0)
+        except Exception:
+            pass
 
 
 def make_font(size, bold=True, symbol=False):
@@ -1110,6 +1335,8 @@ def start_mission(save, mission_idx):
         "t": 0.0,
         "nitro": 1.0,
         "nitro_empty": False,
+        "nitro_on": False,
+        "bump_cd": 0.0,
         "wheel_deg": 0.0,
         "coins_earned": 0,
         "dist": 0.0,
@@ -1179,11 +1406,16 @@ def update_play(g, dt, held, save):
         g["hit_timer"] = max(0.0, g["hit_timer"] - dt)
 
     # Start sanoq: 3-2-1
+    if g["bump_cd"] > 0:
+        g["bump_cd"] = max(0.0, g["bump_cd"] - dt)
     if g["countdown"] > 0:
         prev = g["countdown"]
         g["countdown"] = max(0.0, g["countdown"] - dt)
+        if int(math.ceil(prev)) != int(math.ceil(g["countdown"])) and g["countdown"] > 0.0:
+            play_sound("beep")
         if prev > 0.0 and g["countdown"] <= 0.0:
             g["go_timer"] = 1.0
+            play_sound("go")
         return
     if g["go_timer"] > 0:
         g["go_timer"] = max(0.0, g["go_timer"] - dt)
@@ -1199,6 +1431,8 @@ def update_play(g, dt, held, save):
     nitro_active = False
     if nitro_key and g["nitro"] > 0.02 and not g["nitro_empty"] and abs(car["speed"]) > 1.0:
         nitro_active = True
+        if not g.get("nitro_on"):
+            play_sound("nitro")
         g["nitro"] = max(0.0, g["nitro"] - dt / st["nitro_cap"])
         if g["nitro"] <= 0.001:
             g["nitro_empty"] = True
@@ -1206,6 +1440,7 @@ def update_play(g, dt, held, save):
         g["nitro"] = min(1.0, g["nitro"] + dt * 0.22)
         if g["nitro"] > 0.25:
             g["nitro_empty"] = False
+    g["nitro_on"] = nitro_active
 
     vmax = st["vmax"] * (1.32 if nitro_active else 1.0)
     accel = st["accel_speed"] * (1.7 if nitro_active else 1.0)
@@ -1272,6 +1507,9 @@ def update_play(g, dt, held, save):
                 car["x"] += px if dx > 0 else -px
             else:
                 car["z"] += pz if dz > 0 else -pz
+            if abs(car["speed"]) > 6.0 and g["bump_cd"] <= 0.0:
+                play_sound("crash", 0.85)
+                g["bump_cd"] = 0.45
             car["speed"] *= -0.25
 
     # Tosh bilan to'qnashuv
@@ -1285,6 +1523,9 @@ def update_play(g, dt, held, save):
             push = min_d - d
             car["x"] += nx * push
             car["z"] += nz * push
+            if abs(car["speed"]) > 6.0 and g["bump_cd"] <= 0.0:
+                play_sound("crash", 0.9)
+                g["bump_cd"] = 0.45
             car["speed"] *= -0.35
             if g["hit_timer"] <= 0 and mid not in ("free", "city"):
                 g["hit_timer"] = 1.2
@@ -1305,6 +1546,9 @@ def update_play(g, dt, held, save):
             push = min_d - d
             car["x"] += nx * push
             car["z"] += nz * push
+            if abs(car["speed"]) > 6.0 and g["bump_cd"] <= 0.0:
+                play_sound("crash", 0.7)
+                g["bump_cd"] = 0.45
             car["speed"] *= -0.3
 
     # Raqib mashinalar
@@ -1320,6 +1564,9 @@ def update_play(g, dt, held, save):
                 car["z"] += nz * push
                 o["x"] -= nx * push
                 o["z"] -= nz * push
+                if g["bump_cd"] <= 0.0:
+                    play_sound("crash", 0.6)
+                    g["bump_cd"] = 0.4
                 car["speed"] *= 0.7
                 o["speed"] *= 0.7
         g["rank"] = race_rank(g)
@@ -1330,6 +1577,7 @@ def update_play(g, dt, held, save):
         radius = 2.3 if mid == "collect" else 3.4
         if dist2(car["x"], car["z"], px, pz) < radius:
             g["next"] += 1
+            play_sound("pickup" if mid == "collect" else "gate")
             if g["next"] >= len(g["targets"]):
                 finish_play(g, "won", save)
 
@@ -1347,6 +1595,7 @@ def finish_play(g, state, save):
     if g["state"] != "playing":
         return
     g["state"] = state
+    play_sound("win" if state == "won" else "lose")
     mid = g["mission"]["id"]
     if state == "won":
         if mid == "race":
@@ -1521,14 +1770,14 @@ def build_countdown_surface(label):
 # --- Menyu ekranlari ---
 
 def menu_garage_3d(car, tun, t, car_x_offset=0.0):
-    glViewport(0, 0, SCREEN_W, SCREEN_H)
+    glViewport(0, 0, WIN_W, WIN_H)
     glClearColor(0.07, 0.09, 0.13, 1.0)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
     glDisable(GL_FOG)
 
     glMatrixMode(GL_PROJECTION)
     glLoadIdentity()
-    gluPerspective(45.0, SCREEN_W / float(SCREEN_H), 0.1, 100.0)
+    gluPerspective(45.0, WIN_W / float(WIN_H), 0.1, 100.0)
     glMatrixMode(GL_MODELVIEW)
     glLoadIdentity()
     glLightfv(GL_LIGHT0, GL_POSITION, (0.5, 1.0, 0.6, 0.0))
@@ -1575,7 +1824,7 @@ def build_main_menu(save, sel, car):
         y = 220 + i * 58
         if i == sel:
             pygame.draw.rect(surf, (60, 130, 90, 210), (58, y - 6, 344, 46), border_radius=10)
-            text(surf, "\u25b6 " + it, 76, y, FONT_MED, (255, 255, 255))
+            text(surf, "> " + it, 76, y, FONT_MED, (255, 255, 255))
         else:
             text(surf, it, 76, y, FONT_MED, (190, 200, 205))
 
@@ -1584,7 +1833,7 @@ def build_main_menu(save, sel, car):
     pygame.draw.rect(inf, (0, 0, 0, 140), inf.get_rect(), border_radius=8)
     surf.blit(inf, (40, SCREEN_H - 70))
     surf.blit(info, (52, SCREEN_H - 64))
-    hint = FONT_SMALL.render("W/S - tanlash    Enter - kirish", True, (210, 220, 225))
+    hint = FONT_SMALL.render("W/S - tanlash    Enter - kirish    M - ovoz", True, (210, 220, 225))
     surf.blit(hint, (SCREEN_W - hint.get_width() - 30, SCREEN_H - 62))
     return surf
 
@@ -1672,7 +1921,7 @@ def build_tuning_menu(car, tun, save, sel):
             pygame.draw.rect(hl, (60, 130, 90, 200), hl.get_rect(), border_radius=10)
             surf.blit(hl, (42, y - 8))
         col = (255, 255, 255) if active else (205, 215, 220)
-        text(surf, "\u25b6 " + label if active else "   " + label, 54, y, FONT_MED, col)
+        text(surf, "> " + label if active else "   " + label, 54, y, FONT_MED, col)
         if key == "paint":
             p_idx = tun.get("paint")
             if p_idx is None:
@@ -1771,6 +2020,7 @@ def build_stats_menu(save):
 
 
 def main():
+    init_sounds()
     build_digit_textures()
     save = load_save()
 
@@ -1886,6 +2136,7 @@ def main():
                             tun[row_key] = lvl + 1
                             set_car_tuning(save, save["car"], tun)
                             write_save(save)
+                            play_sound("buy")
             elif key == K_ESCAPE:
                 state["screen"] = "main"
         elif scr == "maps":
@@ -1914,6 +2165,7 @@ def main():
                         if state["g"] is not None:
                             commit_run_stats(state["g"], save)
                         clear_textures()
+                        silence_audio()
                         state["mode"] = "menu"
                         state["screen"] = "main"
                         state["g"] = None
@@ -1923,9 +2175,19 @@ def main():
                         clear_textures()
                         g_old = state["g"]
                         state["g"] = start_mission(save, g_old["mission_idx"])
+                    elif ev.key == K_m:
+                        toggle_mute()
                     elif ev.key == K_F1:
                         pass
                 else:
+                    if ev.key == K_m:
+                        toggle_mute()
+                    elif ev.key in (K_w, K_s, K_UP, K_DOWN, K_a, K_d, K_LEFT, K_RIGHT):
+                        play_sound("move")
+                    elif ev.key in (K_RETURN, K_SPACE, K_KP_ENTER):
+                        play_sound("select")
+                    elif ev.key == K_ESCAPE:
+                        play_sound("back")
                     handle_menu_key(ev.key)
             elif ev.type == pygame.KEYUP:
                 held.discard(ev.key)
@@ -1935,6 +2197,7 @@ def main():
         if state["mode"] == "play" and state["g"] is not None:
             g = state["g"]
             update_play(g, dt, held, save)
+            update_audio(g)
 
             car = g["car"]
             fwd_x, fwd_z = math.sin(car["angle"]), math.cos(car["angle"])
@@ -1944,7 +2207,7 @@ def main():
             eye = (car["x"] - fwd_x * cam_dist, cam_h, car["z"] - fwd_z * cam_dist)
             target = (car["x"] + fwd_x * 2.5, 1.1, car["z"] + fwd_z * 2.5)
 
-            glViewport(0, 0, SCREEN_W, SCREEN_H)
+            glViewport(0, 0, WIN_W, WIN_H)
             sky = g["map"]["sky"]
             glClearColor(sky[0], sky[1], sky[2], 1.0)
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
@@ -1962,7 +2225,7 @@ def main():
 
             glMatrixMode(GL_PROJECTION)
             glLoadIdentity()
-            gluPerspective(58.0 + min(14.0, spd * 0.6) + (4.0 if spd > 0 and g["nitro"] < 0.999 else 0.0), SCREEN_W / float(SCREEN_H), 0.1, 420.0)
+            gluPerspective(58.0 + min(14.0, spd * 0.6) + (4.0 if spd > 0 and g["nitro"] < 0.999 else 0.0), WIN_W / float(WIN_H), 0.1, 420.0)
             glMatrixMode(GL_MODELVIEW)
             glLoadIdentity()
             glLightfv(GL_LIGHT0, GL_POSITION, (0.35, 1.0, 0.25, 0.0))
@@ -2052,7 +2315,7 @@ def main():
 
             if scr == "missions" or scr == "maps":
                 # 3D bo'lmasin, oddiy xarita/topshiriq ekrani
-                glViewport(0, 0, SCREEN_W, SCREEN_H)
+                glViewport(0, 0, WIN_W, WIN_H)
                 glClearColor(0.07, 0.09, 0.13, 1.0)
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
                 surf = build_missions_menu(state["sel_miss"], save) if scr == "missions" else build_maps_menu(state["sel_maps"], save)

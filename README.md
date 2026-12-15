@@ -16,6 +16,12 @@ Python (pygame + OpenGL) da yozilgan 3D mashina o'yini.
 - Shift — nitro
 - R — qayta boshlash
 - Esc — menyu / orqaga
+- M — ovozni o'chirish / yoqish
+
+## Ekran va ovoz
+
+- O'yin to'liq ekranda ochiladi va monitor o'lchamiga moslashadi.
+- Ovoz effektlari: menyu, 3-2-1 start, dvigatel, nitro, to'qnashuv, darvoza, g'alaba va mag'lubiyat.
 
 ## O'rnatish
 
