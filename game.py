@@ -146,7 +146,7 @@ SAVE_PATH = os.path.join(os.path.expanduser("~"), ".tanjiros_cars.json")
 
 def load_save():
     data = {"coins": 0, "car": 0, "map": 0, "best": {}, "tuning": {},
-            "wins": 0, "top_speed": 0, "distance": 0.0, "missions_done": 0}
+            "wins": 0, "top_speed": 0, "distance": 0.0, "missions_done": 0, "sport": False}
     try:
         with open(SAVE_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -160,6 +160,7 @@ def load_save():
             data["top_speed"] = int(raw.get("top_speed", 0))
             data["distance"] = float(raw.get("distance", 0.0))
             data["missions_done"] = int(raw.get("missions_done", 0))
+            data["sport"] = bool(raw.get("sport", False))
     except Exception:
         pass
     return data
@@ -256,6 +257,7 @@ MUTED = False
 SOUNDS = {}
 ENGINE_CH = []
 NITRO_CH = None
+SKID_CH = None
 
 
 def _tone(freq, dur, vol=0.5, kind="sine", freq_to=None, release=0.05):
@@ -324,6 +326,18 @@ def _whoosh_loop():
     return out
 
 
+def _skid_loop():
+    n = int(_MIX_RATE * 0.25)
+    freqs = [1400.0, 1580.0, 1732.0, 1912.0, 2120.0, 2344.0]
+    out = []
+    for i in range(n):
+        t = i / float(_MIX_RATE)
+        s = sum(math.sin(math.tau * fr * t + k * 1.7) for k, fr in enumerate(freqs)) / len(freqs)
+        mod = 0.6 + 0.4 * math.sin(math.tau * 28.0 * t)
+        out.append(s * mod)
+    return out
+
+
 def _to_sound(samples):
     import array
     import io
@@ -357,6 +371,7 @@ def init_sounds():
                                           _tone(90, 0.2, 0.45, freq_to=45, release=0.15)]))
         SOUNDS["nitro"] = _to_sound(_noise(0.5, 0.35, decay=1.5, lowpass=0.55))
         SOUNDS["nitro_loop"] = _to_sound(_whoosh_loop())
+        SOUNDS["skid"] = _to_sound(_skid_loop())
         SOUNDS["win"] = _to_sound(_seq([_tone(523, 0.12, 0.45), _tone(659, 0.12, 0.45),
                                         _tone(784, 0.12, 0.45), _tone(1047, 0.32, 0.45, release=0.12)]))
         SOUNDS["lose"] = _to_sound(_seq([_tone(392, 0.16, 0.45), _tone(311, 0.16, 0.45),
@@ -374,7 +389,7 @@ def init_sounds():
 
 
 def _start_loops():
-    global NITRO_CH
+    global NITRO_CH, SKID_CH
     if not SOUND_ON:
         return
     ENGINE_CH.clear()
@@ -386,6 +401,9 @@ def _start_loops():
     NITRO_CH = pygame.mixer.Channel(4)
     NITRO_CH.play(SOUNDS["nitro_loop"], loops=-1)
     NITRO_CH.set_volume(0.0)
+    SKID_CH = pygame.mixer.Channel(5)
+    SKID_CH.play(SOUNDS["skid"], loops=-1)
+    SKID_CH.set_volume(0.0)
 
 
 def play_sound(name, vol=1.0):
@@ -441,6 +459,12 @@ def update_audio(g):
             NITRO_CH.set_volume(0.32 if g.get("nitro_on") else 0.0)
         except Exception:
             pass
+    if SKID_CH is not None:
+        try:
+            skid = min(0.3, g.get("drift", 0.0) * 0.03) if g.get("sport") else 0.0
+            SKID_CH.set_volume(skid)
+        except Exception:
+            pass
 
 
 def silence_audio():
@@ -454,6 +478,11 @@ def silence_audio():
     if NITRO_CH is not None:
         try:
             NITRO_CH.set_volume(0.0)
+        except Exception:
+            pass
+    if SKID_CH is not None:
+        try:
+            SKID_CH.set_volume(0.0)
         except Exception:
             pass
 
@@ -1337,6 +1366,10 @@ def start_mission(save, mission_idx):
         "nitro_empty": False,
         "nitro_on": False,
         "bump_cd": 0.0,
+        "sport": bool(save.get("sport", False)),
+        "lsx": 0.0,
+        "lsz": 0.0,
+        "drift": 0.0,
         "wheel_deg": 0.0,
         "coins_earned": 0,
         "dist": 0.0,
@@ -1427,6 +1460,7 @@ def update_play(g, dt, held, save):
     left = (K_a in held) or (K_LEFT in held)
     right = (K_d in held) or (K_RIGHT in held)
     nitro_key = (K_LSHIFT in held) or (K_RSHIFT in held)
+    brake = K_SPACE in held
 
     nitro_active = False
     if nitro_key and g["nitro"] > 0.02 and not g["nitro_empty"] and abs(car["speed"]) > 1.0:
@@ -1447,14 +1481,20 @@ def update_play(g, dt, held, save):
     rev_max = st["vmax"] * 0.42
 
     speed = car["speed"]
-    if up:
+    if up and not brake:
         speed += accel * dt
-    if down:
+    if down and not brake:
         if speed > 0:
             speed -= 24.0 * dt
         else:
             speed -= accel * 0.7 * dt
-    if not up and not down:
+    if brake:
+        # Space - tormoz
+        if speed > 0:
+            speed = max(0.0, speed - 44.0 * dt)
+        elif speed < 0:
+            speed = min(0.0, speed + 44.0 * dt)
+    if not up and not down and not brake:
         if speed > 0:
             speed = max(0.0, speed - 9.0 * dt)
         elif speed < 0:
@@ -1463,14 +1503,40 @@ def update_play(g, dt, held, save):
     car["speed"] = speed
 
     steer = (1 if left else 0) - (1 if right else 0)
+    sport = bool(g.get("sport", False))
     if steer != 0 and abs(speed) > 0.4:
         direction = 1.0 if speed > 0 else -1.0
         factor = min(1.0, abs(speed) / (st["vmax"] * 0.35))
-        car["angle"] += steer * st["turn"] * factor * direction * dt
+        car["angle"] += steer * st["turn"] * (1.72 if sport else 1.0) * factor * direction * dt
 
     fwd_x, fwd_z = math.sin(car["angle"]), math.cos(car["angle"])
-    car["x"] += fwd_x * speed * dt
-    car["z"] += fwd_z * speed * dt
+
+    # Sport rejim: drift (mashina yon tomonga sirg'anadi)
+    cs, sn = math.cos(car["angle"]), math.sin(car["angle"])
+    if sport:
+        if steer != 0 and abs(speed) > 5.0:
+            sgn = 1.0 if speed >= 0 else -1.0
+            k_drift = 0.62 * min(1.0, abs(speed) / (st["vmax"] * 0.45))
+            tgt_x = -steer * cs * abs(speed) * k_drift * sgn
+            tgt_z = steer * sn * abs(speed) * k_drift * sgn
+            k = min(1.0, dt * 4.5)
+        else:
+            tgt_x = tgt_z = 0.0
+            k = min(1.0, dt * (1.7 if abs(speed) > 5.0 else 3.5))
+        g["lsx"] += (tgt_x - g["lsx"]) * k
+        g["lsz"] += (tgt_z - g["lsz"]) * k
+    else:
+        g["lsx"] = 0.0
+        g["lsz"] = 0.0
+
+    slide = math.hypot(g["lsx"], g["lsz"])
+    g["drift"] = slide
+    if slide > 0.05:
+        speed *= max(0.2, 1.0 - 0.5 * dt * min(1.0, slide / 5.0))
+        car["speed"] = speed
+
+    car["x"] += (fwd_x * speed + g["lsx"]) * dt
+    car["z"] += (fwd_z * speed + g["lsz"]) * dt
 
     stl = STYLES[g["car_def"]["style"]]
     g["wheel_deg"] += math.degrees(speed * dt / stl["wheel_r"])
@@ -1595,6 +1661,10 @@ def finish_play(g, state, save):
     if g["state"] != "playing":
         return
     g["state"] = state
+    g["nitro_on"] = False
+    g["drift"] = 0.0
+    g["lsx"] = 0.0
+    g["lsz"] = 0.0
     play_sound("win" if state == "won" else "lose")
     mid = g["mission"]["id"]
     if state == "won":
@@ -1722,6 +1792,7 @@ def build_speedo_surface(g):
     surf.blit(sp, sp.get_rect(midright=(150, 48)))
     text(surf, "km/soat", 156, 38, FONT_TINY, (200, 210, 220))
     text(surf, "NITRO", 12, 68, FONT_TINY, (140, 220, 255))
+    text(surf, "SPORT", 146, 68, FONT_TINY, (255, 170, 60) if g.get("sport") else (105, 115, 125))
     bar(surf, 12, 88, 186, 10, g["nitro"], (80, 200, 255), (45, 55, 65))
     return surf
 
@@ -1833,7 +1904,7 @@ def build_main_menu(save, sel, car):
     pygame.draw.rect(inf, (0, 0, 0, 140), inf.get_rect(), border_radius=8)
     surf.blit(inf, (40, SCREEN_H - 70))
     surf.blit(info, (52, SCREEN_H - 64))
-    hint = FONT_SMALL.render("W/S - tanlash    Enter - kirish    M - ovoz", True, (210, 220, 225))
+    hint = FONT_SMALL.render("W/S tanlash  Enter kirish  T sport  M ovoz", True, (210, 220, 225))
     surf.blit(hint, (SCREEN_W - hint.get_width() - 30, SCREEN_H - 62))
     return surf
 
@@ -2177,6 +2248,15 @@ def main():
                         state["g"] = start_mission(save, g_old["mission_idx"])
                     elif ev.key == K_m:
                         toggle_mute()
+                    elif ev.key == K_t:
+                        gg = state["g"]
+                        if gg is not None:
+                            gg["sport"] = not bool(gg.get("sport", False))
+                            gg["lsx"] = 0.0
+                            gg["lsz"] = 0.0
+                            save["sport"] = gg["sport"]
+                            write_save(save)
+                            play_sound("select" if gg["sport"] else "back")
                     elif ev.key == K_F1:
                         pass
                 else:

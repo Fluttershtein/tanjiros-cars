@@ -13,7 +13,9 @@ Python (pygame + OpenGL) da yozilgan 3D mashina o'yini.
 ## Boshqaruv
 
 - WASD — harakat
+- Space — tormoz
 - Shift — nitro
+- T — sport rejim (drift) yoqish / o'chirish
 - R — qayta boshlash
 - Esc — menyu / orqaga
 - M — ovozni o'chirish / yoqish
